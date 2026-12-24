@@ -10,7 +10,7 @@ const OP_HEADERS = ["operationId", "guestId", "shopId", "deviceId", "staff", "ty
 function sheetName_(base, shopId) {
   const id = String(shopId || "");
   if (!SHOP_IDS.includes(id)) throw new Error("invalid_shop");
-  return base + "_" + id.replace("-", "_");
+  return base + "_Shared";
 }
 
 function setup() {
@@ -33,12 +33,13 @@ function doPost(e) {
   try {
     lock.waitLock(25000);
     const body = JSON.parse(e && e.postData && e.postData.contents || "{}");
-    const savedKey = PropertiesService.getScriptProperties().getProperty("API_KEY");
+    const savedKey = PropertiesService.getScriptProperties().getProperty("KEY_" + String(body.shopId || ""));
     if (!savedKey || !constantTimeEqual_(String(body.key || ""), savedKey)) {
       return out_({ error: "unauthorized" });
     }
 
     const shopId = String(body.shopId || "");
+    if (!/^[0-9a-f-]{36}$/i.test(String(body.deviceId))) return out_({error:"invalid_device"});
     const guestSheetName = sheetName_("Guests", shopId);
     const opSheetName = sheetName_("Operations", shopId);
     setup();
@@ -47,8 +48,9 @@ function doPost(e) {
     const opsSheet = ss.getSheetByName(opSheetName);
 
     const existingOps = readOps_(opsSheet);
+    const priorRejected = new Set(readRejected_(ss,String(body.deviceId)).map(r=>r.id));
     const seenOperationIds = new Set(existingOps.map(op => op.id));
-    const knownGuests = new Set(readGuestIds_(guests));
+    const knownGuests = new Set(existingOps.filter(o=>o.type==="create").map(o=>o.guestId));
     const balances = {};
     existingOps.forEach(op => {
       balances[op.guestId] = (balances[op.guestId] || 0) +
@@ -57,14 +59,16 @@ function doPost(e) {
 
     const acceptedIds = [];
     const rejected = [];
-    const incoming = Array.isArray(body.operations) ? body.operations : [];
+    const incoming = Array.isArray(body.operations) ? body.operations.slice(0,200) : [];
 
     incoming.forEach(op => {
       const opId = String(op && op.id || "");
-      if (!opId || seenOperationIds.has(opId)) return; // idempotent retry
+      if (!opId || seenOperationIds.has(opId) || priorRejected.has(opId)) return; // idempotent retry
+      if (String(op.deviceId) !== String(body.deviceId)) return;
       const result = validateAndApply_(op, shopId, knownGuests, balances);
       if (!result.ok) {
         rejected.push({ id: opId, reason: result.reason });
+        ensure_(ss,"Rejected_Shared",["id","deviceId","reason"]).appendRow([opId,String(body.deviceId),result.reason]);
         return;
       }
 
@@ -106,7 +110,7 @@ function validateAndApply_(op, shopId, knownGuests, balances) {
   if (String(op.shopId || "") !== shopId) return { ok: false, reason: "wrong_shop" };
   if (!deviceId || deviceId.length > 128) return { ok: false, reason: "invalid_device" };
   if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return { ok: false, reason: "invalid_date" };
-  if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(purchase) || purchase < 0) {
+  if (!Number.isFinite(amount) || amount < 0 || !Number.isFinite(purchase) || purchase < 0 || purchase>100000 || Math.abs(amount*100-Math.round(amount*100))>0.00001 || Math.abs(purchase*100-Math.round(purchase*100))>0.00001) {
     return { ok: false, reason: "invalid_amount" };
   }
   if (!["create", "earn", "redeem"].includes(type)) return { ok: false, reason: "invalid_type" };
@@ -120,7 +124,7 @@ function validateAndApply_(op, shopId, knownGuests, balances) {
   if (!knownGuests.has(id)) return { ok: false, reason: "guest_not_found" };
 
   if (type === "earn") {
-    const expected = Math.round(purchase * 0.05 * 100) / 100;
+    const expected = Math.ceil(Math.round(purchase * 100) / 20) / 100;
     if (purchase <= 0 || Math.abs(amount - expected) > 0.001) return { ok: false, reason: "invalid_earn_amount" };
     balances[id] = Math.round(((balances[id] || 0) + amount) * 100) / 100;
     return { ok: true };
@@ -128,7 +132,7 @@ function validateAndApply_(op, shopId, knownGuests, balances) {
 
   // Authoritative server-side redemption checks. Both conditions must pass.
   const available = Math.round((balances[id] || 0) * 100) / 100;
-  const maxByPurchase = Math.round(purchase * 0.5 * 100) / 100;
+  const maxByPurchase = Math.floor(Math.round(purchase * 100) / 2) / 100;
   if (purchase <= 0 || amount <= 0 || amount > maxByPurchase + 0.001) {
     return { ok: false, reason: "redeem_over_50_percent" };
   }
@@ -138,7 +142,9 @@ function validateAndApply_(op, shopId, knownGuests, balances) {
 }
 
 function doGet(e) {
+ const lock=LockService.getScriptLock();
   try {
+ lock.waitLock(25000);
     const params = e && e.parameter || {};
     const action = String(params.action || "").toLowerCase();
     const shopId = String(params.shopId || "");
@@ -152,33 +158,31 @@ function doGet(e) {
     if (action === "guest") {
       const id = String(params.id || "");
       if (!/^[0-9a-f-]{36}$/i.test(id)) return out_({ error: "not_found" }, params.callback);
-      const row = findRow_(guests, id);
-      if (!row) return out_({ error: "not_found" }, params.callback);
+      if (!readOps_(opsSheet).some(o=>o.guestId===id && o.type==="create")) return out_({error:"not_found"},params.callback);
       const history = readOps_(opsSheet)
-        .filter(op => op.guestId === id && op.shopId === shopId)
+        .filter(op => op.guestId === id)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       const balance = history.reduce((sum, op) => sum +
         (op.type === "earn" ? op.amount : op.type === "redeem" ? -op.amount : 0), 0);
-      return out_({ guest: { id: id, balance: money2_(balance), shopId: shopId }, operations: history.slice(0, 50) }, params.callback);
+      return out_({ guest: { id: id, balance: money2_(balance), shopId: shopId }, operations: history.slice(0, 50).map(o=>({type:o.type,amount:o.amount,createdAt:o.createdAt})) }, params.callback);
     }
 
-    const savedKey = PropertiesService.getScriptProperties().getProperty("API_KEY");
-    if (!savedKey || !constantTimeEqual_(String(params.key || ""), savedKey)) {
+    const savedKey = PropertiesService.getScriptProperties().getProperty("KEY_" + shopId);
+    if (!savedKey || !validProof_(params,savedKey)) {
       return out_({ error: "unauthorized" }, params.callback);
     }
     if (action !== "all") return out_({ error: "unknown_action" }, params.callback);
 
     rebuildBalances_(guests, opsSheet);
-    const guestRows = guests.getLastRow() > 1
-      ? guests.getRange(2, 1, guests.getLastRow() - 1, 5).getValues() : [];
+    const guestRows = readOps_(opsSheet).filter(o=>o.type==="create").map(o=>[o.guestId,0,o.createdAt,o.shopId,o.createdAt]);
     return out_({
       guests: guestRows.map(row => ({ id: String(row[0]), balance: Number(row[1]) || 0,
         createdAt: row[2], createdShop: row[3], lastUpdated: row[4] })),
-      operations: readOps_(opsSheet)
+      operations: readOps_(opsSheet), rejected: readRejected_(ss, String(params.deviceId || ""))
     }, params.callback);
   } catch (err) {
     return out_({ error: String(err && err.message || err) }, e && e.parameter && e.parameter.callback);
-  }
+  } finally {try{lock.releaseLock();}catch(e){}}
 }
 
 function readGuestIds_(sheet) {
@@ -232,3 +236,7 @@ function out_(value, callback) {
   }
   return ContentService.createTextOutput(payload).setMimeType(ContentService.MimeType.JSON);
 }
+
+function readRejected_(ss, deviceId) { const s=ss.getSheetByName("Rejected_Shared"); return !s||s.getLastRow()<2?[]:s.getRange(2,1,s.getLastRow()-1,3).getValues().filter(r=>String(r[1])===deviceId).map(r=>({id:String(r[0]),reason:String(r[2])})); }
+
+function validProof_(p,key){const slot=Math.floor(Date.now()/60000);return [-1,0,1].some(d=>{const msg="read:"+p.shopId+":"+p.deviceId+":"+(slot+d);const sig=Utilities.computeHmacSha256Signature(msg,key).map(b=>(b&255).toString(16).padStart(2,"0")).join("");return constantTimeEqual_(String(p.proof||""),sig);});}

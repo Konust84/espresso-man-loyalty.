@@ -21,8 +21,8 @@ function render(data,offline=false){
   if(!data.operations?.length)$("history").textContent="Операций пока нет.";
 }
 async function load(){
-  if(!id||!shopId){$("state").textContent="В QR-коде отсутствует номер карты или кофейни.";return;}
-  const cacheKey=`em_guest_${shopId}_${id}`;
+  if(!id){$("state").textContent="В QR-коде отсутствует номер карты или кофейни.";return;}
+  const cacheKey=`em_guest_${id}`;
   if(!API_URL || API_URL.startsWith("__")){
     const cached=localStorage.getItem(cacheKey);
     if(cached){render(JSON.parse(cached),true);return;}
@@ -35,7 +35,7 @@ async function load(){
       const timer=setTimeout(()=>{delete window[callback];script.remove();reject(new Error("timeout"));},25000);
       window[callback]=value=>{clearTimeout(timer);delete window[callback];script.remove();resolve(value);};
       script.onerror=()=>{clearTimeout(timer);delete window[callback];script.remove();reject(new Error("network"));};
-      const url=new URL(API_URL);url.searchParams.set("action","guest");url.searchParams.set("id",id);url.searchParams.set("shopId",shopId||"");url.searchParams.set("callback",callback);script.src=url.toString();document.head.appendChild(script);
+      const url=new URL(API_URL);url.searchParams.set("action","guest");url.searchParams.set("id",id);url.searchParams.set("shopId",shopId||"EM-01");url.searchParams.set("callback",callback);script.src=url.toString();document.head.appendChild(script);
     });
     if(data.error)throw new Error(data.error);
     localStorage.setItem(cacheKey,JSON.stringify(data));render(data,false);

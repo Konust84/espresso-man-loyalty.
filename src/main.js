@@ -1,7 +1,7 @@
 import QRCode from "qrcode";
 import { BrowserMultiFormatReader } from "@zxing/browser";
 import {
-  getGuest, putGuest, addOperation, getOperations, getPending,
+  commitOperation, getGuest, putGuest, addOperation, getOperations, getPending,
   markSynced, getConfig, setConfig, putOperation, getAllGuests
 } from "./store.js";
 import "./style.css";
@@ -98,9 +98,8 @@ function showTab(name){
 async function createGuest(){
   const id=uid(),createdAt=now();
   const guest={id,createdAt,createdShop:config.shopId,balance:0,lastUpdated:createdAt,synced:false};
-  await putGuest(guest);
   const op={id:uid(),guestId:id,shopId:config.shopId,deviceId:config.deviceId,staff:config.staffName||config.deviceName,type:"create",amount:0,purchaseAmount:0,createdAt,synced:false};
-  await addOperation(op);
+  await commitOperation(guest,op);
   $("newGuestResult").hidden=false;
   $("newGuestCode").textContent=id;
   const guestUrl=new URL(`${import.meta.env.BASE_URL}guest.html`,location.origin);
@@ -131,17 +130,7 @@ async function openGuest(raw){
     await syncNow(true);guest=await getGuest(id);
   }
   if(!guest){
-    // The same opaque QR identity can be used at every shop. A shop creates
-    // its own local balance/ledger the first time that card appears there.
-    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)){
-      toast("Некорректный QR-код гостя");return;
-    }
-    const createdAt=now();
-    guest={id,createdAt,createdShop:config.shopId,balance:0,lastUpdated:createdAt,synced:false};
-    await putGuest(guest);
-    await addOperation({id:uid(),guestId:id,shopId:config.shopId,deviceId:config.deviceId,staff:config.staffName||config.deviceName,type:"create",amount:0,purchaseAmount:0,createdAt,synced:false});
-    if(navigator.onLine)syncNow(true);
-    toast("Карта добавлена в базу этой кофейни");
+    toast("Карта не найдена. Сначала синхронизируй базу.");return;
   }
   currentGuest=guest;
   $("guestCard").hidden=false;
@@ -172,28 +161,31 @@ function openAmountDialog(mode){
   $("amountDialog").showModal();
 }
 async function confirmOperation(){
+ if(syncBusy || $("confirmAmount").disabled)return;
+ $("confirmAmount").disabled=true; try {
   const mode=$("amountDialog").dataset.mode,purchase=Number($("amountInput").value);
-  if(!Number.isFinite(purchase)||purchase<=0){toast("Укажи корректную сумму");return;}
+  if(!Number.isFinite(purchase)||purchase<=0||purchase>100000||Math.abs(purchase*100-Math.round(purchase*100))>0.00001){toast("Укажи корректную сумму");return;}
   let type,amount;
-  if(mode==="earn"){type="earn";amount=Math.round(purchase*0.05*100)/100;}
+  if(mode==="earn"){type="earn";amount=Math.ceil(Math.round(purchase*100)/20)/100;}
   else{
     type="redeem";amount=Number($("redeemInput").value);
-    const max=Math.min(Number(currentGuest.balance),purchase*0.5);
-    if(!Number.isFinite(amount)||amount<=0||amount>max+0.001){toast(`Максимум списания: ${money(max)}`);return;}
+    const max=Math.min(Number(currentGuest.balance),Math.floor(Math.round(purchase*100)/2)/100);
+    if(!Number.isFinite(amount)||amount<=0||amount>max+0.000001||Math.abs(amount*100-Math.round(amount*100))>0.00001){toast(`Максимум списания: ${money(max)}`);return;}
   }
   const createdAt=now();
   const op={id:uid(),guestId:currentGuest.id,shopId:config.shopId,deviceId:config.deviceId,staff:config.staffName||config.deviceName,type,amount:Math.round(amount*100)/100,purchaseAmount:purchase,createdAt,synced:false};
   const next=Number(currentGuest.balance)+(type==="earn"?amount:-amount);
   currentGuest={...currentGuest,balance:Math.round(next*100)/100,lastUpdated:createdAt,synced:false};
-  await putGuest(currentGuest);await addOperation(op);
+  await commitOperation(currentGuest,op);
   $("amountDialog").close();$("balance").textContent=money(currentGuest.balance);
   $("guestSyncState").textContent="Есть локальные изменения";
   await renderGuestHistory(currentGuest.id);await refreshStats();
   toast(type==="earn"?`Начислено ${money(amount)}`:`Списано ${money(amount)}`);
-  if(navigator.onLine)syncNow(true);
+  if(navigator.onLine)setTimeout(()=>syncNow(true),0);
+ }catch(e){toast("Операция не сохранена: "+e.message);currentGuest=await getGuest(currentGuest.id);}finally{$("confirmAmount").disabled=false;}
 }
 function operationHTML(o){
-  const label=o.type==="earn"?"Начисление":o.type==="redeem"?"Списание":o.type==="create"?"Создание карты":"Операция";
+  const label=o.rejected?"Отклонено: "+escapeHTML(o.rejected):o.type==="earn"?"Начисление":o.type==="redeem"?"Списание":o.type==="create"?"Создание карты":"Операция";
   const sign=o.type==="earn"?"+":o.type==="redeem"?"−":"";
   return `<div class="record"><div><strong>${label}</strong><small>${fmtDate(o.createdAt)} · ${o.shopId} · ${escapeHTML(o.staff||"Бариста")}</small></div><b class="${o.type}">${sign}${money(o.amount)}</b></div>`;
 }
@@ -211,11 +203,13 @@ async function refreshStats(){
   $("pendingCount").textContent=pending.length;$("totalCount").textContent=ops.length;
 }
 async function saveSync(){
+  const u=$("apiUrl").value.trim(); if(!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)){toast("Некорректный адрес сервера");return;}
   config={...config,apiUrl:$("apiUrl").value.trim().replace(/\/$/,""),apiKey:$("apiKey").value.trim()};
   await setConfig(config);toast("Параметры синхронизации сохранены");
 }
+async function readProof(){const slot=Math.floor(Date.now()/60000);const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(config.apiKey),{name:"HMAC",hash:"SHA-256"},false,["sign"]);const sig=await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(`read:${config.shopId}:${config.deviceId}:${slot}`));return Array.from(new Uint8Array(sig),b=>b.toString(16).padStart(2,"0")).join("");}
 async function syncNow(silent=false){
-  if(syncBusy||!config?.apiUrl||!config?.apiKey||!navigator.onLine)return;
+  if($("confirmAmount").disabled||syncBusy||!config?.apiUrl||!config?.apiKey||!navigator.onLine)return;
   syncBusy=true;
   if(!silent)$("syncMessage").textContent="Синхронизация…";
   try{
@@ -225,12 +219,13 @@ async function syncNow(silent=false){
       // POST sends the payload; JSONP below confirms which operation IDs arrived.
       await fetch(config.apiUrl,{method:"POST",mode:"no-cors",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({key:config.apiKey,shopId:config.shopId,deviceId:config.deviceId,operations:pending})});
     }
-    const shared=await jsonp(`${config.apiUrl}?key=${encodeURIComponent(config.apiKey)}&action=all&shopId=${encodeURIComponent(config.shopId)}`);
+    const shared=await jsonp(`${config.apiUrl}?proof=${encodeURIComponent(await readProof())}&action=all&deviceId=${encodeURIComponent(config.deviceId)}&shopId=${encodeURIComponent(config.shopId)}`);
     if(shared.error)throw new Error(shared.error);
     const sharedIds=new Set((shared.operations||[]).map(o=>o.id));
     await markSynced((await getPending()).filter(o=>sharedIds.has(o.id)).map(o=>o.id));
     for(const op of shared.operations||[])await putOperation({...op,synced:true});
-    const localOps=await getOperations();
+    for(const r of shared.rejected||[]){const o=(await getOperations()).find(x=>x.id===r.id);if(o&&!o.synced)await putOperation({...o,synced:true,rejected:r.reason});}
+    const localOps=(await getOperations()).filter(o=>!o.rejected);
     for(const g of shared.guests||[]){
       const ledger=localOps.filter(o=>o.guestId===g.id);
       const localPending=ledger.some(o=>!o.synced);

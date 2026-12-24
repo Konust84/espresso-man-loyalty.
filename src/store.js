@@ -10,11 +10,11 @@ function openDB(){
       if(!db.objectStoreNames.contains("operations")){const s=db.createObjectStore("operations",{keyPath:"id"});s.createIndex("guestId","guestId");s.createIndex("synced","synced");}
       if(!db.objectStoreNames.contains("config"))db.createObjectStore("config",{keyPath:"key"});
     };
-    req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
+    tx.oncomplete=()=>resolve(req.result);tx.onabort=()=>reject(tx.error);req.onerror=()=>reject(req.error);
   });
   return dbPromise;
 }
-function request(store,mode,fn){return openDB().then(db=>new Promise((resolve,reject)=>{const tx=db.transaction(store,mode);const req=fn(tx.objectStore(store));req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);}));}
+function request(store,mode,fn){return openDB().then(db=>new Promise((resolve,reject)=>{const tx=db.transaction(store,mode);const req=fn(tx.objectStore(store));tx.oncomplete=()=>resolve(req.result);tx.onabort=()=>reject(tx.error);req.onerror=()=>reject(req.error);}));}
 export const getAllGuests=()=>request("guests","readonly",s=>s.getAll());
 export const getGuest=id=>request("guests","readonly",s=>s.get(id));
 export const putGuest=g=>request("guests","readwrite",s=>s.put(g));
@@ -32,3 +32,5 @@ export async function markSynced(ids){
 }
 export async function getConfig(){const v=await request("config","readonly",s=>s.get("main"));return v?.value||null;}
 export const setConfig=v=>request("config","readwrite",s=>s.put({key:"main",value:v}));
+
+export async function commitOperation(guest,op){const db=await openDB();return new Promise((resolve,reject)=>{const tx=db.transaction(["guests","operations"],"readwrite");tx.objectStore("guests").put(guest);tx.objectStore("operations").add(op);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});}
