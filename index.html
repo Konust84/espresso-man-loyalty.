@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#18251f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Espresso Man">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <title>Espresso Man Loyalty</title>
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">ESPRESSO <span>MAN</span></div>
+      <div class="status"><i id="onlineDot"></i><span id="networkStatus">Проверка связи…</span></div>
+    </header>
+    <main>
+      <section class="setup card" id="setup">
+        <h1>Настройка точки</h1>
+        <p class="muted">Укажи номер кофейни и название устройства. Настройка хранится на этом телефоне.</p>
+        <label>Номер кофейни
+          <select id="shopId">
+            <option value="EM-01">Кофейня №1</option>
+            <option value="EM-02">Кофейня №2</option>
+            <option value="EM-03">Кофейня №3</option>
+            <option value="EM-04">Кофейня №4</option>
+          </select>
+        </label>
+        <label>Название телефона
+          <input id="deviceName" placeholder="Например: Бариста 1">
+        </label>
+        <label>Имя бариста (необязательно)
+          <input id="staffName" placeholder="Например: Анна">
+        </label>
+        <button id="saveSetup" class="primary">Сохранить настройки</button>
+      </section>
+
+      <section id="workspace" hidden>
+        <div class="pointline">
+          <div><small class="muted">Текущая точка</small><strong id="pointLabel">Кофейня №1</strong></div>
+          <button class="ghost small" id="editSetup">Настройки</button>
+        </div>
+        <nav class="tabs">
+          <button class="tab active" data-tab="guest">Гость</button>
+          <button class="tab" data-tab="new">Новая карта</button>
+          <button class="tab" data-tab="history">История</button>
+          <button class="tab" data-tab="sync">Синхронизация</button>
+        </nav>
+
+        <section class="tabpage" id="tab-guest">
+          <div class="card">
+            <h2>Найти гостя</h2>
+            <button class="primary" id="scanBtn">Сканировать QR-код</button>
+            <div class="or">или</div>
+            <label>Вставить код гостя
+              <input id="guestCode" placeholder="ID гостевой карты">
+            </label>
+            <button class="secondary" id="findGuest">Найти карту</button>
+            <video id="scanner" playsinline hidden></video>
+            <p class="muted tiny" id="scanHint">Камера работает при наличии разрешения и HTTPS.</p>
+          </div>
+          <div class="card" id="guestCard" hidden>
+            <div class="row between">
+              <div><small class="muted">Гостевая карта</small><h2 id="guestTitle">Гость</h2></div>
+              <span class="pill" id="guestSyncState">Локально</span>
+            </div>
+            <div class="balance"><small>Бонусный баланс</small><strong id="balance">0 ₽</strong></div>
+            <div class="actions">
+              <button class="primary" id="earnBtn">Начислить 5%</button>
+              <button class="secondary" id="redeemBtn">Списать бонусы</button>
+            </div>
+            <div class="history-head"><h3>Последние операции</h3></div>
+            <div id="guestHistory" class="records"></div>
+          </div>
+        </section>
+
+        <section class="tabpage" id="tab-new" hidden>
+          <div class="card">
+            <h2>Новая гостевая карта</h2>
+            <p class="muted">Личные данные не нужны. Создаётся случайный уникальный код.</p>
+            <button class="primary" id="createGuest">Создать QR-карту</button>
+            <div id="newGuestResult" hidden class="qrresult">
+              <canvas id="qrCanvas"></canvas>
+              <strong id="newGuestCode" class="code"></strong>
+              <div class="actions">
+                <button class="secondary" id="downloadQR">Сохранить QR</button>
+                <button class="ghost" id="copyCode">Копировать код</button>
+              </div>
+              <p class="muted tiny">Гость может сохранить QR как фотографию или открыть свою гостевую страницу.</p>
+              <a id="guestLink" class="guestlink" target="_blank" rel="noopener">Открыть гостевую страницу</a>
+            </div>
+          </div>
+        </section>
+
+        <section class="tabpage" id="tab-history" hidden>
+          <div class="card">
+            <div class="row between"><h2>История операций</h2><button class="ghost small" id="exportCsv">Экспорт CSV</button></div>
+            <div id="allHistory" class="records"></div>
+          </div>
+        </section>
+
+        <section class="tabpage" id="tab-sync" hidden>
+          <div class="card">
+            <h2>Синхронизация</h2>
+            <p class="muted">Операции сохраняются на этом телефоне. При подключении сервера они будут передаваться в общую базу.</p>
+            <div class="syncstats">
+              <div><small>Ожидают отправки</small><strong id="pendingCount">0</strong></div>
+              <div><small>Всего операций</small><strong id="totalCount">0</strong></div>
+            </div>
+            <label>Адрес Google Apps Script
+              <input id="apiUrl" placeholder="https://script.google.com/macros/s/.../exec">
+            </label>
+            <label>Ключ синхронизации
+              <input id="apiKey" type="password" placeholder="Общий ключ для четырёх телефонов">
+            </label>
+            <button class="primary" id="saveSync">Сохранить параметры</button>
+            <button class="secondary" id="syncNow">Синхронизировать сейчас</button>
+            <p class="tiny muted" id="syncMessage">Сервер ещё не подключён.</p>
+          </div>
+        </section>
+      </section>
+    </main>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <dialog id="amountDialog">
+      <form method="dialog" class="dialogform">
+        <h2 id="dialogTitle">Сумма покупки</h2>
+        <p class="muted" id="dialogDescription">Выбери сумму или введи вручную.</p>
+        <div class="quickAmounts" id="quickAmounts">
+          <button type="button" data-amount="150">150 ₽</button>
+          <button type="button" data-amount="200">200 ₽</button>
+          <button type="button" data-amount="250">250 ₽</button>
+          <button type="button" data-amount="300">300 ₽</button>
+          <button type="button" data-amount="350">350 ₽</button>
+          <button type="button" data-amount="400">400 ₽</button>
+          <button type="button" data-amount="500">500 ₽</button>
+        </div>
+        <label>Или сумма вручную, ₽<input id="amountInput" type="number" min="1" step="0.01" inputmode="decimal"></label>
+        <div id="redeemOptions" hidden>
+          <label>Сколько бонусов списать, ₽<input id="redeemInput" type="number" min="0.01" step="0.01" inputmode="decimal"></label>
+          <p class="tiny muted" id="redeemLimit"></p>
+        </div>
+        <div class="actions">
+          <button class="ghost" value="cancel">Отмена</button>
+          <button class="primary" type="button" id="confirmAmount">Продолжить</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
