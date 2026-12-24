@@ -1,7 +1,7 @@
 import QRCode from "qrcode";
 import { BrowserMultiFormatReader } from "@zxing/browser";
 import {
-  commitOperation, getGuest, putGuest, addOperation, getOperations, getPending,
+  applyShared, commitOperation, getGuest, putGuest, addOperation, getOperations, getPending,
   markSynced, getConfig, setConfig, putOperation, getAllGuests
 } from "./store.js";
 import "./style.css";
@@ -10,7 +10,7 @@ const $ = id => document.getElementById(id);
 const money = n => `${Number(n || 0).toLocaleString("ru-RU",{maximumFractionDigits:2})} ₽`;
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
-let config=null, currentGuest=null, scanner=null, scanControls=null, syncBusy=false;
+let config=null, currentGuest=null, scanner=null, scanControls=null, syncBusy=false, creating=false;
 
 const shopNames={"EM-01":"Кофейня №1","EM-02":"Кофейня №2","EM-03":"Кофейня №3","EM-04":"Кофейня №4"};
 
@@ -50,7 +50,7 @@ async function init(){
   $("copyCode").onclick=()=>navigator.clipboard.writeText($("newGuestCode").textContent).then(()=>toast("Код скопирован"));
   $("exportCsv").onclick=exportCsv;
   $("saveSync").onclick=saveSync;
-  $("syncNow").onclick=syncNow;
+  $("syncNow").onclick=()=>syncNow(false);
   document.querySelectorAll("[data-amount]").forEach(b=>b.onclick=()=>{$("amountInput").value=b.dataset.amount;});
   window.addEventListener("online",()=>{updateNetwork();syncNow(true);});
   window.addEventListener("offline",updateNetwork);
@@ -96,6 +96,7 @@ function showTab(name){
   if(name==="sync")refreshStats();
 }
 async function createGuest(){
+ if(creating||syncBusy)return; creating=true; $("createGuest").disabled=true; try {
   const id=uid(),createdAt=now();
   const guest={id,createdAt,createdShop:config.shopId,balance:0,lastUpdated:createdAt,synced:false};
   const op={id:uid(),guestId:id,shopId:config.shopId,deviceId:config.deviceId,staff:config.staffName||config.deviceName,type:"create",amount:0,purchaseAmount:0,createdAt,synced:false};
@@ -108,7 +109,9 @@ async function createGuest(){
   await QRCode.toCanvas($("qrCanvas"),guestUrl.toString(),{width:240,margin:2,color:{dark:"#18251f",light:"#ffffff"}});
   $("guestLink").textContent=guestUrl.toString();
   $("guestLink").href=guestUrl.toString();
-  refreshStats();
+  await refreshStats();
+ }catch(e){toast("Ошибка создания карты: "+e.message);}finally{creating=false;$("createGuest").disabled=false;}
+ if(navigator.onLine)syncNow(true);
 }
 function downloadQR(){
   const a=document.createElement("a");
@@ -209,7 +212,7 @@ async function saveSync(){
 }
 async function readProof(){const slot=Math.floor(Date.now()/60000);const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(config.apiKey),{name:"HMAC",hash:"SHA-256"},false,["sign"]);const sig=await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(`read:${config.shopId}:${config.deviceId}:${slot}`));return Array.from(new Uint8Array(sig),b=>b.toString(16).padStart(2,"0")).join("");}
 async function syncNow(silent=false){
-  if($("confirmAmount").disabled||syncBusy||!config?.apiUrl||!config?.apiKey||!navigator.onLine)return;
+  if(creating||$("confirmAmount").disabled||syncBusy||!config?.apiUrl||!config?.apiKey||!navigator.onLine)return;
   syncBusy=true;
   if(!silent)$("syncMessage").textContent="Синхронизация…";
   try{
@@ -217,21 +220,11 @@ async function syncNow(silent=false){
     if(pending.length){
       // Apps Script ContentService has limited CORS support. A simple no-cors
       // POST sends the payload; JSONP below confirms which operation IDs arrived.
-      await fetch(config.apiUrl,{method:"POST",mode:"no-cors",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({key:config.apiKey,shopId:config.shopId,deviceId:config.deviceId,operations:pending})});
+      await fetch(config.apiUrl,{method:"POST",mode:"no-cors",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({key:config.apiKey,shopId:config.shopId,deviceId:config.deviceId,operations:pending.slice(0,200)})});
     }
     const shared=await jsonp(`${config.apiUrl}?proof=${encodeURIComponent(await readProof())}&action=all&deviceId=${encodeURIComponent(config.deviceId)}&shopId=${encodeURIComponent(config.shopId)}`);
     if(shared.error)throw new Error(shared.error);
-    const sharedIds=new Set((shared.operations||[]).map(o=>o.id));
-    await markSynced((await getPending()).filter(o=>sharedIds.has(o.id)).map(o=>o.id));
-    for(const op of shared.operations||[])await putOperation({...op,synced:true});
-    for(const r of shared.rejected||[]){const o=(await getOperations()).find(x=>x.id===r.id);if(o&&!o.synced)await putOperation({...o,synced:true,rejected:r.reason});}
-    const localOps=(await getOperations()).filter(o=>!o.rejected);
-    for(const g of shared.guests||[]){
-      const ledger=localOps.filter(o=>o.guestId===g.id);
-      const localPending=ledger.some(o=>!o.synced);
-      const balance=ledger.reduce((sum,o)=>sum+(o.type==="earn"?Number(o.amount||0):o.type==="redeem"?-Number(o.amount||0):0),0);
-      await putGuest({...g,balance:Math.round(balance*100)/100,synced:!localPending});
-    }
+    await applyShared(shared);
     $("syncMessage").textContent=`Обновлено. Операций в общей базе: ${(shared.operations||[]).length}.`;
     await refreshStats();
     if(!silent)toast("Общая база синхронизирована");
@@ -246,4 +239,4 @@ async function exportCsv(){
   const blob=new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"}),url=URL.createObjectURL(blob);
   const a=document.createElement("a");a.href=url;a.download="espresso-man-operations.csv";a.click();URL.revokeObjectURL(url);
 }
-init();
+init().catch(e=>{console.error(e);alert("Ошибка запуска локальной базы: "+e.message);});
